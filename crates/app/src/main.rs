@@ -2,18 +2,23 @@
 
 mod autostart;
 mod configure;
+mod connections;
 mod conns;
+mod dashboard;
+mod diag;
 mod elevate;
 mod icons;
 mod list;
 mod logo;
+mod nav;
 mod picker;
+mod settings;
 mod theme;
 mod tray;
 mod version;
 mod watcher;
 
-use eframe::egui::{self, Align, Color32, Layout, RichText};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke};
 use rerout_common::adapters::{self, Adapter};
 use rerout_common::config::{self, Config, Rule};
 use std::collections::{HashMap, HashSet};
@@ -22,6 +27,8 @@ use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use conns::ConnAction;
 
 fn main() -> eframe::Result {
     // Started by "Restart as administrator": wait until the old instance has exited
@@ -41,12 +48,13 @@ fn main() -> eframe::Result {
     let tray_ok = tray::create(autostart::is_enabled());
     // Start hidden only when the tray works, otherwise the window could not be restored
     let minimized = tray_ok && std::env::args().any(|a| a == "--minimized");
+    tray::set_hidden(minimized);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(tray::WINDOW_TITLE)
-            .with_inner_size([1000.0, 640.0])
-            .with_min_inner_size([760.0, 420.0])
+            .with_inner_size([1180.0, 700.0])
+            .with_min_inner_size([900.0, 460.0])
             .with_icon(egui::IconData {
                 rgba: logo::icon_rgba(256),
                 width: 256,
@@ -94,7 +102,7 @@ struct App {
     view: View,
     icons: icons::IconCache,
     /// normalized exe path -> number of processes that could not load the DLL
-    sandboxed: HashMap<String, usize>,
+    sandboxed: HashMap<String, HashSet<u32>>,
     /// live per-application socket summary for the icon in the list (normalized exe path)
     summaries: HashMap<String, conns::Summary>,
     summary_updated: Instant,
@@ -102,6 +110,20 @@ struct App {
     list_state: list::State,
     /// pid -> exe path cache used to attribute sockets to rules
     owner_paths: HashMap<u32, Option<String>>,
+    /// left navigation panel
+    nav: nav::Nav,
+    /// current page of the sidebar
+    page: nav::Page,
+    dash: dashboard::State,
+    /// number of processes that belong to the applications in the list
+    rule_procs: usize,
+    /// sockets of all applications (Connections page)
+    all_conns: Vec<conns::ConnRow>,
+    all_conns_updated: Instant,
+    conn_page: connections::State,
+    settings: settings::State,
+    /// performance counters (Settings page)
+    diag: diag::Diag,
 }
 
 impl App {
@@ -114,6 +136,7 @@ impl App {
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_default();
+        let nav = nav::Nav::new(&ctx);
         watcher::spawn(shared_rules.clone(), seen.clone(), dist.clone(), tx, ctx);
         let mut app = Self {
             cfg,
@@ -138,6 +161,15 @@ impl App {
             summaries: HashMap::new(),
             summary_updated: Instant::now(),
             list_state: list::State::default(),
+            nav,
+            page: nav::Page::Dashboard,
+            dash: dashboard::State::new(),
+            rule_procs: 0,
+            all_conns: Vec::new(),
+            all_conns_updated: Instant::now(),
+            conn_page: connections::State::new(),
+            settings: settings::State::new(),
+            diag: diag::Diag::new(),
             owner_paths: HashMap::new(),
         };
         app.remember_names();
@@ -206,6 +238,11 @@ impl App {
             return;
         }
         let owner = watcher::process_trees(&keys, &mut self.owner_paths);
+        self.rule_procs = owner.len();
+        // forget processes that have exited: the hint counts only live ones
+        for set in self.sandboxed.values_mut() {
+            set.retain(|pid| owner.contains_key(pid));
+        }
         let allowed: Vec<Option<Vec<String>>> = self
             .cfg
             .rules
@@ -220,6 +257,89 @@ impl App {
             .collect();
         let sums = conns::summarize(&owner, &self.adapters, &allowed);
         self.summaries = keys.into_iter().zip(sums).collect();
+    }
+
+    /// Rebuild the socket table of all applications (Connections page).
+    fn refresh_all_conns(&mut self) {
+        self.all_conns_updated = Instant::now();
+        let keys: Vec<String> = self
+            .cfg
+            .rules
+            .iter()
+            .map(|r| config::norm_path(&r.exe_path))
+            .collect();
+        let owner = watcher::process_trees(&keys, &mut self.owner_paths);
+        self.rule_procs = owner.len();
+        let names: HashMap<u32, String> = watcher::processes()
+            .into_iter()
+            .map(|(pid, _, name)| (pid, name))
+            .collect();
+
+        let mut rows: Vec<conns::ConnRow> = Vec::new();
+        for (i, r) in self.cfg.rules.iter().enumerate() {
+            let pids: HashMap<u32, String> = owner
+                .iter()
+                .filter(|(_, ri)| **ri == i)
+                .filter_map(|(pid, _)| names.get(pid).map(|n| (*pid, n.clone())))
+                .collect();
+            if pids.is_empty() {
+                continue;
+            }
+            let allowed: Option<&[String]> = if r.enabled && r.configured {
+                Some(r.allowed.as_slice())
+            } else {
+                None
+            };
+            let app = Path::new(&r.exe_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| r.exe_path.clone());
+            let mut part = conns::collect(&pids, &self.adapters, allowed);
+            for row in &mut part {
+                row.app = app.clone();
+            }
+            rows.append(&mut part);
+        }
+        self.all_conns = rows;
+    }
+
+    /// Close buttons of the Connections page.
+    fn handle_page_conn_action(&mut self, action: ConnAction) {
+        let msg = match action {
+            ConnAction::None => return,
+            ConnAction::Close(t) => match conns::close_tcp4(t) {
+                Ok(()) => "Connection closed. The app will reconnect using the current rule.".to_string(),
+                Err(e) => format!("Could not close the connection: {e}"),
+            },
+            ConnAction::CloseDenied => {
+                let targets: Vec<conns::Target> = self
+                    .all_conns
+                    .iter()
+                    .filter(|r| r.verdict == conns::Verdict::Denied)
+                    .filter_map(|r| r.target)
+                    .collect();
+                let mut closed = 0;
+                let mut error = None;
+                for t in targets {
+                    match conns::close_tcp4(t) {
+                        Ok(()) => closed += 1,
+                        Err(e) => error = Some(e),
+                    }
+                }
+                match error {
+                    None => format!("Closed {closed} connection(s). The app will reconnect using the current rule."),
+                    Some(e) => format!("Closed {closed}, but some failed: {e}"),
+                }
+            }
+            ConnAction::Elevate => {
+                if elevate::restart_as_admin() {
+                    tray::quit(); // the new, elevated instance takes over
+                }
+                "The administrator restart was cancelled".to_string()
+            }
+        };
+        self.conn_page.msg = msg;
+        self.refresh_all_conns();
     }
 
     fn rule_index(&self, path: &str) -> Option<usize> {
@@ -364,18 +484,32 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let started = Instant::now();
+        self.frame(ctx);
+        self.diag.record(started.elapsed());
+    }
+}
+
+impl App {
+    /// One UI frame.
+    fn frame(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 watcher::Event::Info(m) => self.status = m,
-                watcher::Event::Sandboxed { key, name } => {
-                    let count = self.sandboxed.entry(key).or_insert(0);
-                    *count += 1;
-                    let n = *count;
+                watcher::Event::Sandboxed { key, name, pid } => {
+                    let set = self.sandboxed.entry(key).or_default();
+                    set.insert(pid);
+                    let n = set.len();
                     self.status = format!(
                         "{name}: {n} process(es) could not load the DLL (sandboxed or protected). See the hint on its card."
                     );
                 }
             }
+        }
+
+        // Hidden in the tray: no UI work and no timers at all (the watcher thread runs on its own)
+        if tray::is_hidden() {
+            return;
         }
 
         // Close button: minimize to the tray instead of quitting
@@ -396,6 +530,7 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             if let Some(i) = self.add_dropped(dropped) {
                 self.view = self.configure_view(i);
+                self.page = nav::Page::Applications;
             }
         }
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -417,30 +552,107 @@ impl eframe::App for App {
         if self.last_refresh.elapsed() > Duration::from_secs(5) {
             self.refresh_adapters();
         }
-        ctx.request_repaint_after(Duration::from_secs(2));
-        if matches!(self.view, View::List) && self.summary_updated.elapsed() > Duration::from_secs(2) {
+        let on_dashboard = self.page == nav::Page::Dashboard;
+        let needs_stats = on_dashboard || self.page == nav::Page::Interfaces;
+        let on_conns = self.page == nav::Page::Connections;
+        ctx.request_repaint_after(Duration::from_secs(if needs_stats || on_conns { 1 } else { 2 }));
+        let list_visible = self.page == nav::Page::Applications && matches!(self.view, View::List);
+        if (on_dashboard || list_visible) && self.summary_updated.elapsed() > Duration::from_secs(2) {
+            let t = Instant::now();
             self.refresh_summaries();
+            self.diag.summaries_ms = diag::ms(t);
+        }
+        if needs_stats {
+            self.dash.refresh(&self.adapters, &self.summaries);
+        }
+        if on_conns && self.all_conns_updated.elapsed() > Duration::from_secs(1) {
+            let t = Instant::now();
+            self.refresh_all_conns();
+            self.diag.conns_ms = diag::ms(t);
         }
 
-        // ---- top bar ----
-        let in_list = matches!(self.view, View::List);
+        // ---- layout: sidebar | page, status bar below the page ----
         let cur_compact = self.cfg.compact;
+        let n_apps = self.cfg.rules.len();
+        let n_active = self.cfg.rules.iter().filter(|r| r.enabled && r.configured).count();
         let mut open_picker = false;
         let mut browse = false;
         let mut refresh = false;
         let mut new_group = false;
         let mut new_compact: Option<bool> = None;
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.heading("Rerout");
-                ui.label(RichText::new(format!("v{}", version::VERSION)).small().weak())
-                    .on_hover_text(version::about());
-                if in_list {
-                    // the rightmost control is added first
+        let mut nav_click: Option<nav::Page> = None;
+        let mut page_conn_action = ConnAction::None;
+
+        egui::SidePanel::left("nav")
+            .exact_width(216.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::SIDEBAR_BG)
+                    .inner_margin(egui::Margin::symmetric(12.0, 16.0)),
+            )
+            .show(ctx, |ui| {
+                nav_click = self.nav.ui(ui, self.page);
+                let r = ui.max_rect();
+                ui.painter()
+                    .vline(r.right() + 11.0, r.y_range(), Stroke::new(1.0_f32, theme::SIDEBAR_STROKE));
+            });
+
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::SIDEBAR_BG)
+                    .inner_margin(egui::Margin::symmetric(16.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&self.status).small().color(theme::GRAY));
+            });
+
+        // ---- the page: the current view ----
+        let existing: HashSet<String> = self
+            .cfg
+            .rules
+            .iter()
+            .map(|r| config::norm_path(&r.exe_path))
+            .collect();
+        let mut view = std::mem::replace(&mut self.view, View::List);
+        let mut next: Option<View> = None;
+        let mut acts = list::Acts::default();
+        let mut cfg_action = configure::Action::None;
+        let mut pick_action = picker::Action::None;
+
+        let page = egui::Frame::none()
+            .fill(theme::PAGE_BG)
+            .inner_margin(egui::Margin::symmetric(26.0, 20.0));
+        egui::CentralPanel::default().frame(page).show(ctx, |ui| match self.page {
+            nav::Page::Dashboard => {
+                self.dash.ui(ui, &self.cfg, &self.adapters, &self.summaries, self.rule_procs)
+            }
+            nav::Page::Applications => match &mut view {
+            View::List => {
+                // page header: title, subtitle, actions
+                ui.label(RichText::new("Applications").strong().size(24.0));
+                ui.label(
+                    RichText::new(format!("{n_apps} applications \u{b7} {n_active} active rules"))
+                        .small()
+                        .color(theme::GRAY),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if let Some(c) = list::view_toggle(ui, cur_compact) {
+                        new_compact = Some(c);
+                    }
+                    // the actions are on the right; the leftmost of them is the main one
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Refresh").on_hover_text("Refresh the interface list").clicked() {
                             refresh = true;
+                        }
+                        if ui
+                            .button("+ Group")
+                            .on_hover_text("Create a group; drag applications into it")
+                            .clicked()
+                        {
+                            new_group = true;
                         }
                         if ui
                             .button("+ Browse...")
@@ -456,55 +668,9 @@ impl eframe::App for App {
                         {
                             open_picker = true;
                         }
-                        if ui
-                            .button("+ Group")
-                            .on_hover_text("Create a group; drag applications into it")
-                            .clicked()
-                        {
-                            new_group = true;
-                        }
-                        ui.separator();
-                        if ui
-                            .selectable_label(!cur_compact, "Expanded")
-                            .on_hover_text("Full information about every application")
-                            .clicked()
-                        {
-                            new_compact = Some(false);
-                        }
-                        if ui
-                            .selectable_label(cur_compact, "Compact")
-                            .on_hover_text("One line per application")
-                            .clicked()
-                        {
-                            new_compact = Some(true);
-                        }
                     });
-                }
-            });
-            ui.add_space(6.0);
-        });
-
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.label(RichText::new(&self.status).small().weak());
-            ui.add_space(4.0);
-        });
-
-        // ---- central area: the current view ----
-        let existing: HashSet<String> = self
-            .cfg
-            .rules
-            .iter()
-            .map(|r| config::norm_path(&r.exe_path))
-            .collect();
-        let mut view = std::mem::replace(&mut self.view, View::List);
-        let mut next: Option<View> = None;
-        let mut acts = list::Acts::default();
-        let mut cfg_action = configure::Action::None;
-        let mut pick_action = picker::Action::None;
-
-        egui::CentralPanel::default().show(ctx, |ui| match &mut view {
-            View::List => {
+                });
+                ui.add_space(6.0);
                 acts = list::ui(
                     ui,
                     &mut self.cfg,
@@ -513,10 +679,16 @@ impl eframe::App for App {
                     &self.sandboxed,
                     &self.summaries,
                     &mut self.list_state,
-                )
+                );
             }
             View::Configure(c) => cfg_action = c.ui(ui, &self.adapters, &mut self.icons),
             View::Picker(p) => pick_action = p.ui(ui, &self.adapters, &existing, &mut self.icons),
+            },
+            nav::Page::Connections => {
+                page_conn_action = connections::ui(&mut self.conn_page, ui, &self.all_conns, self.elevated)
+            }
+            nav::Page::Interfaces => self.dash.interfaces_ui(ui, &self.cfg, &self.adapters),
+            nav::Page::Settings => self.settings.ui(ui, self.elevated, &self.diag),
         });
 
         match &mut view {
@@ -624,6 +796,16 @@ impl eframe::App for App {
                 next = Some(self.configure_view(i));
             }
         }
+        if let Some(p) = nav_click {
+            if p == nav::Page::Applications && self.page == nav::Page::Applications {
+                next = Some(View::List); // "Applications" again: back to the list
+            }
+            self.page = p;
+            if p == nav::Page::Connections {
+                self.refresh_all_conns();
+            }
+        }
+        self.handle_page_conn_action(page_conn_action);
         self.view = next.unwrap_or(view);
 
         // ---- connections window ----
@@ -669,15 +851,6 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
-}
-
-/// What the user asked for in the Connections window.
-#[derive(Clone, Copy)]
-enum ConnAction {
-    None,
-    Close(conns::Target),
-    CloseDenied,
-    Elevate,
 }
 
 impl App {
@@ -791,12 +964,12 @@ fn details_ui(
              Updates every second.",
         )
         .small()
-        .weak(),
+        .color(theme::GRAY),
     );
     ui.separator();
 
     if visible.is_empty() {
-        ui.label(RichText::new("No open connections (the app is not running or not using the network)").weak());
+        ui.label(RichText::new("No open connections (the app is not running or not using the network)").color(theme::GRAY));
         return action;
     }
 

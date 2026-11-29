@@ -5,7 +5,7 @@
 //! settings the rule had when the view was opened.
 
 use crate::{icons::IconCache, theme};
-use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke};
+use eframe::egui::{self, Align, Layout, RichText, Stroke};
 use rerout_common::adapters::Adapter;
 use rerout_common::config::Rule;
 use std::collections::HashMap;
@@ -136,7 +136,7 @@ impl Configure {
                 icons.show(ui, &self.exe_path, 36.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(&file_name).strong().size(16.0));
-                    ui.label(RichText::new(&self.exe_path).small().weak());
+                    ui.label(RichText::new(&self.exe_path).small().color(theme::GRAY));
                 });
             });
         });
@@ -147,7 +147,7 @@ impl Configure {
                  in Allowed (top = highest priority); if it goes down, the next one is used. \
                  Denied interfaces are never used.",
             )
-            .weak(),
+            .color(theme::GRAY),
         );
 
         if !self.activated {
@@ -228,7 +228,7 @@ impl Configure {
         ui.label(
             RichText::new("Changes are applied immediately. Revert undoes everything since you opened this screen.")
                 .small()
-                .weak(),
+                .color(theme::GRAY),
         );
         ui.horizontal(|ui| {
             if ui
@@ -293,11 +293,11 @@ fn column(
     };
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).strong().size(16.0).color(color));
-        ui.label(RichText::new(format!("{} - {}", items.len(), note)).small().weak());
+        ui.label(RichText::new(format!("{} - {}", items.len(), note)).small().color(theme::GRAY));
     });
 
     let frame = egui::Frame::none()
-        .fill(Color32::from_rgb(25, 27, 32))
+        .fill(theme::WELL)
         .stroke(Stroke::new(1.0_f32, theme::CARD_STROKE))
         .rounding(10.0)
         .inner_margin(egui::Margin::same(8.0));
@@ -312,7 +312,7 @@ fn column(
                 if items.is_empty() {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("Drop interfaces here").weak());
+                        ui.label(RichText::new("Drop interfaces here").color(theme::GRAY));
                     });
                 }
                 for (row, guid) in items.iter().enumerate() {
@@ -385,13 +385,13 @@ fn card(
                         } else {
                             a.ipv4.join(", ")
                         };
-                        ui.label(RichText::new(ips).small().weak());
+                        ui.label(RichText::new(ips).small().color(theme::GRAY));
                     }
                     None => {
                         let title = names.get(guid).map(String::as_str).unwrap_or("Unknown interface");
                         ui.label(RichText::new(title).strong().color(theme::GRAY));
                         let tail = guid.get(guid.len().saturating_sub(9)..).unwrap_or(guid);
-                        ui.label(RichText::new(format!("not present now (...{tail})")).small().weak());
+                        ui.label(RichText::new(format!("not present now (...{tail})")).small().color(theme::GRAY));
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| match adapter {

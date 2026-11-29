@@ -197,7 +197,7 @@ impl Picker {
                 q.is_empty() || e.name.to_lowercase().contains(&q) || lower.contains(&q)
             })
             .collect();
-        ui.label(RichText::new(format!("{} applications", visible.len())).small().weak());
+        ui.label(RichText::new(format!("{} applications", visible.len())).small().color(theme::GRAY));
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (i, e) in visible.iter().enumerate() {
@@ -214,14 +214,14 @@ impl Picker {
                                         ui.label(
                                             RichText::new(format!("{} processes", e.pids.len()))
                                                 .small()
-                                                .weak(),
+                                                .color(theme::GRAY),
                                         );
                                     }
                                 });
-                                ui.label(RichText::new(&e.path).small().weak());
+                                ui.label(RichText::new(&e.path).small().color(theme::GRAY));
                                 ui.horizontal_wrapped(|ui| {
                                     if e.tcp + e.udp + e.listen == 0 {
-                                        ui.label(RichText::new("No network activity").small().weak());
+                                        ui.label(RichText::new("No network activity").small().color(theme::GRAY));
                                     }
                                     if e.tcp > 0 {
                                         theme::chip(ui, format!("TCP {}", e.tcp), theme::ACCENT);
@@ -242,12 +242,12 @@ impl Picker {
                                     if more > 0 {
                                         text.push_str(&format!(" and {more} more"));
                                     }
-                                    ui.label(RichText::new(text).small().weak());
+                                    ui.label(RichText::new(text).small().color(theme::GRAY));
                                 }
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if already {
-                                    ui.label(RichText::new("Already added").weak());
+                                    ui.label(RichText::new("Already added").color(theme::GRAY));
                                 } else if ui.add(theme::primary("Add")).clicked() {
                                     action = Action::Add(e.path.clone());
                                 }

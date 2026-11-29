@@ -1,6 +1,6 @@
 use std::ffi::{c_char, CStr};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
     GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
 };
 
@@ -18,6 +18,10 @@ pub struct Adapter {
     pub if_type: u32,
     pub ipv4: Vec<String>,
     pub ipv6: Vec<String>,
+    /// first IPv4 gateway
+    pub gateway: Option<String>,
+    /// link speed in bits per second (0 or u64::MAX = unknown)
+    pub link_speed: u64,
     pub up: bool,
 }
 
@@ -61,7 +65,10 @@ unsafe fn wstr(p: *const u16) -> String {
 pub fn list() -> Vec<Adapter> {
     let mut out = Vec::new();
     unsafe {
-        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let flags = GAA_FLAG_SKIP_ANYCAST
+            | GAA_FLAG_SKIP_MULTICAST
+            | GAA_FLAG_SKIP_DNS_SERVER
+            | GAA_FLAG_INCLUDE_GATEWAYS;
         let mut size: u32 = 16 * 1024;
         let mut buf: Vec<u64>; // u64 -> выравнивание по 8 байт
         let mut tries = 0;
@@ -120,6 +127,18 @@ pub fn list() -> Vec<Adapter> {
                 u = ua.Next;
             }
 
+            let mut gateway = None;
+            let mut g = a.FirstGatewayAddress;
+            while !g.is_null() {
+                let ga = &*g;
+                let sa = ga.Address.lpSockaddr;
+                if gateway.is_none() && !sa.is_null() && (*sa).sa_family == 2 {
+                    let d = &(*sa).sa_data;
+                    gateway = Some(format!("{}.{}.{}.{}", d[2] as u8, d[3] as u8, d[4] as u8, d[5] as u8));
+                }
+                g = ga.Next;
+            }
+
             out.push(Adapter {
                 guid,
                 name: wstr(a.FriendlyName),
@@ -129,6 +148,8 @@ pub fn list() -> Vec<Adapter> {
                 if_type: a.IfType,
                 ipv4,
                 ipv6,
+                gateway,
+                link_speed: a.TransmitLinkSpeed,
                 up: a.OperStatus == IF_OPER_STATUS_UP,
             });
         }

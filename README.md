@@ -18,6 +18,10 @@ The version lives in one place: `[workspace.package] version` in the root `Cargo
 window (hover for build date and commit), the tray tooltip and the properties of `rerout.exe`.
 See `CHANGELOG.md`.
 
+## Pages
+Dashboard (live overview), Applications (the rules), Connections (all sockets of the applications in the
+list), Interfaces (adapters and their traffic), Settings (autostart, administrator rights, files, about).
+
 ## Using it
 * **+ Running apps** - pick a process from the list (icon, process count, TCP/UDP sockets,
   interfaces in use, remote endpoints). **+ Browse...** or drag & drop an `.exe` / shortcut.

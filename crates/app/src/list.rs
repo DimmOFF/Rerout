@@ -9,7 +9,7 @@ use crate::{conns, icons::IconCache, theme};
 use eframe::egui::{self, Align, Layout, RichText, Stroke};
 use rerout_common::adapters::Adapter;
 use rerout_common::config::{self, Config, Dest, Group, Rule};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Width of the button block of an expanded card / of a compact card.
@@ -60,7 +60,7 @@ pub struct Acts {
 struct Ctx<'a> {
     adapters: &'a [Adapter],
     groups: &'a [Group],
-    sandboxed: &'a HashMap<String, usize>,
+    sandboxed: &'a HashMap<String, HashSet<u32>>,
     summaries: &'a HashMap<String, conns::Summary>,
     compact: bool,
 }
@@ -79,7 +79,7 @@ pub fn ui(
     cfg: &mut Config,
     adapters: &[Adapter],
     icons: &mut IconCache,
-    sandboxed: &HashMap<String, usize>,
+    sandboxed: &HashMap<String, HashSet<u32>>,
     summaries: &HashMap<String, conns::Summary>,
     state: &mut State,
 ) -> Acts {
@@ -92,9 +92,9 @@ pub fn ui(
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("No applications yet").size(20.0));
             ui.add_space(4.0);
-            ui.label(RichText::new("Use \"+ Running apps\" to pick a process,").weak());
-            ui.label(RichText::new("\"+ Browse...\" to choose an .exe,").weak());
-            ui.label(RichText::new("or drag & drop an .exe or a shortcut onto this window.").weak());
+            ui.label(RichText::new("Use \"+ Running apps\" to pick a process,").color(theme::GRAY));
+            ui.label(RichText::new("\"+ Browse...\" to choose an .exe,").color(theme::GRAY));
+            ui.label(RichText::new("or drag & drop an .exe or a shortcut onto this window.").color(theme::GRAY));
         });
         return acts;
     }
@@ -162,7 +162,7 @@ pub fn ui(
                 } else {
                     "Drop here to move to the end, without a group"
                 };
-                ui.label(RichText::new(text).weak());
+                ui.label(RichText::new(text).color(theme::GRAY));
             });
             if let Some(p) = dropped {
                 match *p {
@@ -187,7 +187,7 @@ fn ungrouped_header(ui: &mut egui::Ui, count: usize, acts: &mut Acts) {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Ungrouped").strong().size(16.0).color(theme::GRAY));
-                ui.label(RichText::new(format!("{count} app(s)")).small().weak());
+                ui.label(RichText::new(format!("{count} app(s)")).small().color(theme::GRAY));
             });
         })
         .response;
@@ -245,7 +245,7 @@ fn group_header(ui: &mut egui::Ui, g: &Group, count: usize, state: &mut State, a
                             if title.clicked() {
                                 acts.toggle_group = Some(g.id);
                             }
-                            ui.label(RichText::new(format!("{count} app(s)")).small().weak());
+                            ui.label(RichText::new(format!("{count} app(s)")).small().color(theme::GRAY));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.menu_button("...", |ui| {
@@ -293,6 +293,53 @@ fn group_header(ui: &mut egui::Ui, g: &Group, count: usize, state: &mut State, a
             _ => {}
         }
     }
+}
+
+/// Compact / Expanded switch as two icon buttons in one segmented control.
+/// Returns the new mode (true = compact) when the user clicked one.
+pub fn view_toggle(ui: &mut egui::Ui, compact: bool) -> Option<bool> {
+    let mut picked = None;
+    let cell = egui::vec2(36.0, 30.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(cell.x * 2.0, cell.y), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, theme::CARD);
+    ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0_f32, theme::CARD_STROKE));
+
+    for (i, is_compact) in [true, false].into_iter().enumerate() {
+        let r = egui::Rect::from_min_size(rect.min + egui::vec2(cell.x * i as f32, 0.0), cell);
+        let resp = ui.interact(r, ui.id().with(("view_toggle", i)), egui::Sense::click());
+        let active = compact == is_compact;
+        if active {
+            ui.painter().rect_filled(r.shrink(2.0), 6.0, theme::PRIMARY);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r.shrink(2.0), 6.0, theme::NAV_HOVER);
+        }
+        let col = if active { egui::Color32::WHITE } else { theme::GRAY };
+        let s = Stroke::new(1.6_f32, col);
+        let c = r.center();
+        if is_compact {
+            // list: three lines
+            for dy in [-5.0_f32, 0.0, 5.0] {
+                ui.painter()
+                    .line_segment([egui::pos2(c.x - 6.0, c.y + dy), egui::pos2(c.x + 6.0, c.y + dy)], s);
+            }
+        } else {
+            // cards: two stacked blocks
+            for dy in [-4.5_f32, 4.5] {
+                ui.painter().rect_stroke(
+                    egui::Rect::from_center_size(egui::pos2(c.x, c.y + dy), egui::vec2(13.0, 7.0)),
+                    2.0,
+                    s,
+                );
+            }
+        }
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if is_compact { "Compact: one line per application" } else { "Expanded: full information" });
+        if resp.clicked() {
+            picked = Some(is_compact);
+        }
+    }
+    picked
 }
 
 /// Grip on the left of a card / group header. Only this handle starts a drag, so everything
@@ -372,7 +419,7 @@ fn row(ui: &mut egui::Ui, cx: &Ctx, i: usize, rule: &mut Rule, icons: &mut IconC
     let item = Item {
         file_name,
         resolved: config::resolve(rule, cx.adapters),
-        failed: cx.sandboxed.get(&key).copied().unwrap_or(0),
+        failed: cx.sandboxed.get(&key).map(|s| s.len()).unwrap_or(0),
         sum: cx.summaries.get(&key).copied().unwrap_or_default(),
         browser,
     };
@@ -455,7 +502,7 @@ fn card_expanded(
                                 warn_icon(ui, item.sum, item.failed, item.browser);
                             }
                         });
-                        ui.label(RichText::new(&rule.exe_path).small().weak());
+                        ui.label(RichText::new(&rule.exe_path).small().color(theme::GRAY));
 
                         if rule.configured {
                             info(ui, rule, cx.adapters, item.resolved);
@@ -625,7 +672,7 @@ fn status_chip(ui: &mut egui::Ui, rule: &Rule, resolved: Option<&Adapter>) {
 /// One short line of text for the compact view.
 fn compact_summary(ui: &mut egui::Ui, rule: &Rule, adapters: &[Adapter]) {
     if !rule.configured {
-        ui.label(RichText::new("Click Configure to choose interfaces").small().weak());
+        ui.label(RichText::new("Click Configure to choose interfaces").small().color(theme::GRAY));
         return;
     }
     let denied = adapters.iter().filter(|a| !rule.is_allowed(&a.guid)).count();
@@ -637,7 +684,7 @@ fn compact_summary(ui: &mut egui::Ui, rule: &Rule, adapters: &[Adapter]) {
             if rule.allow_loopback { "allowed" } else { "blocked" }
         ))
         .small()
-        .weak(),
+        .color(theme::GRAY),
     );
 }
 
@@ -645,7 +692,7 @@ fn compact_summary(ui: &mut egui::Ui, rule: &Rule, adapters: &[Adapter]) {
 fn info(ui: &mut egui::Ui, rule: &Rule, adapters: &[Adapter], resolved: Option<&Adapter>) {
     // Allowed (priority order)
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Allowed:").small().weak());
+        ui.label(RichText::new("Allowed:").small().color(theme::GRAY));
         if rule.allowed.is_empty() {
             theme::chip(ui, "none", theme::RED);
         }
@@ -670,7 +717,7 @@ fn info(ui: &mut egui::Ui, rule: &Rule, adapters: &[Adapter], resolved: Option<&
     // Denied = every present interface that is not allowed
     let denied: Vec<&Adapter> = adapters.iter().filter(|a| !rule.is_allowed(&a.guid)).collect();
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Denied:").small().weak());
+        ui.label(RichText::new("Denied:").small().color(theme::GRAY));
         if denied.is_empty() {
             theme::chip(ui, "none", theme::GRAY);
         }
@@ -680,7 +727,7 @@ fn info(ui: &mut egui::Ui, rule: &Rule, adapters: &[Adapter], resolved: Option<&
     });
 
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Loopback:").small().weak());
+        ui.label(RichText::new("Loopback:").small().color(theme::GRAY));
         if rule.allow_loopback {
             theme::chip(ui, "allowed", theme::GREEN);
         } else {
@@ -790,7 +837,7 @@ fn warn_icon(ui: &mut egui::Ui, sum: conns::Summary, failed: usize, browser: boo
                  (documented by Chromium; newer versions may ignore it):",
             );
             ui.label(RichText::new(CHROMIUM_FLAG).monospace());
-            ui.label(RichText::new("Click the icon to copy the flag.").weak());
+            ui.label(RichText::new("Click the icon to copy the flag.").color(theme::GRAY));
         }
     });
     if browser && resp.clicked() {

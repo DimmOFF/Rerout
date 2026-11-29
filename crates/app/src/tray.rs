@@ -5,6 +5,7 @@
 //! не обрабатывались бы.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::ptr::{null, null_mut};
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -12,8 +13,8 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use windows_sys::Win32::Foundation::{GetLastError, BOOL, HWND, LPARAM};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, MessageBoxW, SetForegroundWindow,
-    ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MessageBoxW,
+    SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
 };
 
 pub const WINDOW_TITLE: &str = "Rerout";
@@ -69,7 +70,29 @@ fn main_hwnd() -> HWND {
     found
 }
 
+/// The main window is hidden in the tray (set by us; see `is_hidden`).
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_hidden(hidden: bool) {
+    HIDDEN.store(hidden, Ordering::SeqCst);
+}
+
+/// Is the window hidden in the tray? While it is, the UI does no work at all.
+pub fn is_hidden() -> bool {
+    if !HIDDEN.load(Ordering::SeqCst) {
+        return false;
+    }
+    // The flag can be stale (e.g. a second instance showed the window): ask Windows
+    let h = main_hwnd();
+    if !h.is_null() && unsafe { IsWindowVisible(h) } != 0 {
+        HIDDEN.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
 pub fn show_main_window() {
+    HIDDEN.store(false, Ordering::SeqCst);
     unsafe {
         let h = main_hwnd();
         if h.is_null() {
@@ -85,6 +108,7 @@ pub fn hide_main_window() {
         let h = main_hwnd();
         if !h.is_null() {
             ShowWindow(h, SW_HIDE);
+            HIDDEN.store(true, Ordering::SeqCst);
         }
     }
 }

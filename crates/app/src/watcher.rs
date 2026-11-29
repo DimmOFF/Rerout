@@ -66,6 +66,9 @@ pub fn full_path(pid: u32) -> Option<String> {
 /// Set while Rerout is shutting down and releasing its DLL: the watcher must not inject again.
 pub static STOP: AtomicBool = AtomicBool::new(false);
 
+/// Thread id of the watcher thread (for the performance view in Settings).
+pub static TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Messages from the background watcher to the UI.
 pub enum Event {
     /// text for the status bar
@@ -73,7 +76,7 @@ pub enum Event {
     /// a process of this app (normalized exe path = `key`) could not load the DLL:
     /// typically a sandboxed Chromium subprocess. Reported separately so that a
     /// browser with many such processes does not flood the status bar.
-    Sandboxed { key: String, name: String },
+    Sandboxed { key: String, name: String, pid: u32 },
 }
 
 pub fn spawn(
@@ -83,7 +86,12 @@ pub fn spawn(
     tx: Sender<Event>,
     ctx: eframe::egui::Context,
 ) {
-    std::thread::spawn(move || loop {
+    std::thread::spawn(move || {
+        TID.store(
+            unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+            Ordering::Relaxed,
+        );
+        loop {
         std::thread::sleep(Duration::from_millis(500));
         if STOP.load(Ordering::Relaxed) {
             continue;
@@ -127,6 +135,7 @@ pub fn spawn(
                 Err(e) if e.contains("failed to load") => Event::Sandboxed {
                     key: path.clone(),
                     name: name.clone(),
+                    pid: *pid,
                 },
                 Err(e) => Event::Info(format!("Could not attach to {name} (PID {pid}): {e}")),
             };
@@ -135,6 +144,7 @@ pub fn spawn(
         }
 
         seen.lock().unwrap().retain(|p| alive.contains(p));
+        }
     });
 }
 

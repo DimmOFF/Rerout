@@ -28,6 +28,15 @@ pub enum Verdict {
     Local,
 }
 
+/// What the user asked for on a connections screen.
+#[derive(Clone, Copy)]
+pub enum ConnAction {
+    None,
+    Close(Target),
+    CloseDenied,
+    Elevate,
+}
+
 /// Endpoints of an IPv4 TCP connection (what SetTcpEntry needs to identify it).
 #[derive(Clone, Copy)]
 pub struct Target {
@@ -39,6 +48,8 @@ pub struct Target {
 
 #[derive(Clone)]
 pub struct ConnRow {
+    /// application (rule) this process belongs to; filled only for the all-applications page
+    pub app: String,
     pub proc: String,
     pub proto: &'static str,
     pub local: String,
@@ -240,6 +251,7 @@ pub fn collect(
         };
 
         rows.push(ConnRow {
+            app: String::new(),
             proc: format!("{name} ({})", c.pid),
             proto: c.proto,
             local: fmt_addr(c.local, c.lport),
@@ -308,6 +320,8 @@ pub fn close_tcp4(t: Target) -> Result<(), String> {
 /// Short per-application summary of its sockets, for the icon in the main list.
 #[derive(Default, Clone, Copy)]
 pub struct Summary {
+    /// live sockets on allowed interfaces (only for enforced rules)
+    pub allowed: usize,
     /// live sockets on interfaces that are not allowed
     pub denied: usize,
     /// sockets on loopback addresses (not affected by the interface rules)
@@ -339,7 +353,9 @@ pub fn summarize(
             Some(a) => list.iter().any(|g| g.eq_ignore_ascii_case(&a.guid)),
             None => false,
         };
-        if !ok {
+        if ok {
+            out[i].allowed += 1;
+        } else {
             out[i].denied += 1;
         }
     }
